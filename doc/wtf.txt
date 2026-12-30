@@ -1,0 +1,510 @@
+*wtf.nvim*  *wtf.txt*  *wtf*
+
+Wtf.nvim: educational AI conversations anchored to your code
+================================================================================
+
+Ask "wtf is this code doing?" about a visual selection without leaving Neovim.
+Answers are stored as plain JSON, anchored to the selected code (not just line
+numbers), and restored when you reopen the file. Wtf.nvim does not modify source
+code and has no agents, tools, completion, or indexing.
+
+================================================================================
+CONTENTS                                                    *wtf-contents*
+
+    1. Requirements .......................... |wtf-requirements|
+    2. Installation and setup ................ |wtf-setup|
+    3. Quick start ........................... |wtf-quickstart|
+    4. Commands .............................. |wtf-commands|
+    5. Keymaps ............................... |wtf-keymaps|
+    6. Window keys ........................... |wtf-window-keys|
+    7. Providers ............................. |wtf-providers|
+    8. Configuration ......................... |wtf-configuration|
+    9. Anchoring and lifecycle ............... |wtf-anchors|
+   10. Storage ............................... |wtf-storage|
+   11. Troubleshooting ....................... |wtf-troubleshooting|
+   12. Tests ................................. |wtf-tests|
+   13. Limitations ........................... |wtf-limitations|
+   14. License ............................... |wtf-license|
+
+================================================================================
+1. REQUIREMENTS                                         *wtf-requirements*
+
+    - Neovim 0.10 or newer (tested with Neovim 0.13).
+    - `curl` in `PATH` for provider requests.
+    - A provider: OpenAI (or OpenAI-compatible endpoint), Ollama, or an
+      existing GitHub Copilot login. See |wtf-providers|.
+    - Python 3 only for running the test suite (local mock server).
+
+================================================================================
+2. INSTALLATION AND SETUP                                      *wtf-setup*
+
+Put the repository on 'runtimepath' (for example with lazy.nvim, packadd, or
+a package under `site/pack/.../start/wtf.nvim`), then call:
+
+>lua
+    require("wtf").setup({
+      provider = "openai",  -- "openai" | "ollama" | "copilot"
+      providers = {
+        openai = { model = "gpt-4o-mini" }, -- reads OPENAI_API_KEY
+      },
+    })
+<
+
+`plugin/wtf.lua` defines the user commands eagerly, so they also work without
+calling `setup()`; in that case defaults are applied lazily on first use.
+
+`setup({opts})`                             *wtf.setup()*
+    Deep-merges `opts` over the defaults, validates the result, closes Wtf
+    windows, cancels in-flight requests, installs keymaps, defines commands, and
+    attaches loaded file-backed buffers. Calling it again re-applies
+    configuration from defaults plus the new options, removes only Wtf's own
+    previous mappings, and rebuilds anchor tracking from storage. Invalid
+    options raise a descriptive error.
+
+================================================================================
+3. QUICK START                                            *wtf-quickstart*
+
+    1. Select code in visual mode (`v`, `V`, or blockwise CTRL-V).
+    2. Press your ask keymap (default `<leader>wa`) or run `:'<,'>WtfAsk`.
+    3. Type a question in the floating prompt and press CTRL-S (or `:w` or
+       `Enter` in normal mode).
+    4. Read the answer. Press `i`, `a`, or `Enter` for a follow-up, `q` to close.
+    5. Later, put the cursor on the code and run `:WtfOpen`, or browse with
+       `:WtfList`.
+
+Closing a conversation window does not cancel an in-flight request. When the
+answer arrives you get an "Answer ready" notification; reopen the conversation
+with `:WtfOpen` or `:WtfList`.
+
+================================================================================
+4. COMMANDS                                               *wtf-commands*
+
+:WtfAsk                                                     *:WtfAsk*
+    Ask about the current visual selection. Without a visual selection or
+    range, shows a notice explaining how to select code. Accepts a range, for
+    example `:'<,'>WtfAsk` or `:2,4WtfAsk`, which asks about those lines in
+    linewise mode.
+
+:WtfOpen                                                    *:WtfOpen*
+    Open the active conversation anchored at the cursor line, or focus its
+    existing window. If several active conversations cover the line, a picker
+    is shown. If none do, shows a quiet hint.
+
+:WtfList [scope]                                            *:WtfList*
+    Open the conversation list. `scope` is `file` (default), `project`, or
+    `all`; scopes are tab-completed. In the list, `a` cycles
+    file -> project -> all -> file while keeping the original source file
+    context. Project scope uses the current project root (the current working
+    directory when the buffer is unnamed).
+
+:WtfArchive                                                 *:WtfArchive*
+    Archive the conversation in the focused conversation window, or the active
+    conversation at the cursor. If several active conversations overlap at the
+    cursor, a picker is shown. Archiving cancels a pending request silently,
+    removes the sign, keeps all messages, and sets status `archived`.
+
+:WtfDelete                                                  *:WtfDelete*
+    Permanently delete the conversation in the focused conversation window, or
+    the active conversation at the cursor (picker on overlap). Asks for an
+    explicit confirmation that defaults to Cancel. Deleting cancels a pending
+    request silently, removes the conversation file and index entry, clears the
+    sign, and closes the conversation window.
+
+================================================================================
+5. KEYMAPS                                                 *wtf-keymaps*
+
+Defaults installed by `setup()`:
+
+    Mode    Key             Action                          ~
+    x       <leader>wa      Ask about the selection
+    n       <leader>wo      Open conversation at cursor
+    n       <leader>wl      List conversations
+
+Customise or disable:
+
+>lua
+    require("wtf").setup({
+      keymaps = {
+        ask = "<leader>qq", -- unspecified keys keep their defaults
+        open = false,       -- disable one mapping
+      },
+    })
+    -- or disable all Wtf keymaps:
+    -- require("wtf").setup({ keymaps = false })
+<
+
+Existing user mappings are never overwritten. If a configured key is already
+mapped in the required mode, Wtf skips it and notifies once. Re-running
+`setup()` removes only mappings Wtf installed and that you have not since
+replaced.
+
+================================================================================
+6. WINDOW KEYS                                         *wtf-window-keys*
+
+Question prompt (first question and follow-ups):
+
+    Mode      Key                     Action                  ~
+    Insert    CTRL-S                  Send the question
+    Insert    Esc, CTRL-C             Cancel and close
+    Normal    Enter, CTRL-S, :w       Send the question
+    Normal    q, Esc                  Cancel and close
+
+    Empty or whitespace-only questions are rejected with a notice. The selected
+    code is previewed above the input using virtual lines, limited by
+    `window.preview` (longer selections show a "… N more lines" summary). The
+    follow-up prompt has no code preview.
+
+Conversation window (read-only `markdown` scratch buffer):
+
+    Key             Action                                          ~
+    Enter, i, a     Ask a follow-up (blocked while a request is pending)
+    q, Esc          Close the window (does not cancel the request)
+    x               Cancel the in-flight request
+    r               Retry the last unanswered question after error or cancel
+
+    Turns are labelled "You" and "Wtf" with timestamps. While waiting, a
+    "Thinking…" block is shown. Failures show "Request failed: ..." and
+    "Press r to retry."; cancellations show "Request cancelled." with the same
+    retry hint. Answers, including fenced Markdown code blocks, are displayed
+    as text. Stale, orphaned, and archived conversations can be followed up;
+    doing so never restores a sign.
+
+Conversation list:
+
+    Key             Action                                          ~
+    Enter           Open the selected conversation
+    a               Switch scope: file -> project -> all -> file
+    q, Esc          Close the list
+
+    Rows show `[status]`, relative location `file:start-end`, title, and
+    relative time. Long titles are truncated.
+
+Picker (several overlapping conversations):
+
+    Key             Action                                          ~
+    Enter           Choose the highlighted conversation
+    q, Esc          Dismiss without doing anything
+
+================================================================================
+7. PROVIDERS                                             *wtf-providers*
+
+Requests run asynchronously via `vim.system()` executing
+`curl -q --config -`. The URL, headers, body, and credentials are passed through
+curl's stdin config, never through process arguments. Responses are
+non-streaming JSON. Credentials are never written to conversation files or the
+index.
+
+OPENAI AND OPENAI-COMPATIBLE                             *wtf-openai*
+
+>lua
+    providers = {
+      openai = {
+        endpoint = "https://api.openai.com/v1",
+        model = "gpt-4o-mini",
+        api_key = nil,   -- string or function; nil reads OPENAI_API_KEY
+        headers = {},    -- extra headers
+        timeout = 120,   -- seconds
+      },
+    }
+<
+
+`endpoint` may be a base URL (`/chat/completions` is appended) or the full
+chat-completions URL. The response must follow the OpenAI chat-completions
+format (`choices[1].message.content`, as a string or list of text parts).
+`Content-Type` and `Authorization` headers cannot be overridden via `headers`.
+
+OLLAMA                                                   *wtf-ollama*
+
+>lua
+    provider = "ollama",
+    providers = {
+      ollama = {
+        endpoint = "http://localhost:11434", -- /api/chat is appended
+        model = "llama3.2",
+        timeout = 120,
+      },
+    }
+<
+
+No API key is used. The endpoint may also be the full `/api/chat` URL.
+
+GITHUB COPILOT                                           *wtf-copilot*
+
+>lua
+    provider = "copilot",
+    providers = {
+      copilot = {
+        model = "gpt-4o",   -- "auto" omits the model field
+        endpoint = nil,     -- nil uses the endpoint from token exchange
+        oauth_token = nil,  -- string/function; nil uses existing login/env
+        token_endpoint =
+          "https://api.github.com/copilot_internal/v2/token",
+        timeout = 120,
+      },
+    }
+<
+
+Wtf exchanges an existing Copilot OAuth token for a short-lived session token,
+then calls the chat-completions endpoint. Credentials are resolved in order:
+
+    1. `providers.copilot.oauth_token` (string or function).
+    2. `GH_COPILOT_TOKEN`, then `GITHUB_COPILOT_TOKEN`.
+    3. `GITHUB_TOKEN` when `CODESPACES` is set.
+    4. `apps.json` or `hosts.json` credential files with a `github.com` entry
+       containing `oauth_token`, searched under
+       `$XDG_CONFIG_HOME/github-copilot`, `~/.config/github-copilot`,
+       `%LOCALAPPDATA%/github-copilot`, and
+       `stdpath("data")/github-copilot`.
+
+    COPILOT CAVEAT: the token exchange and chat endpoint are undocumented
+    internal GitHub interfaces, not a public stable API. The adapter is verified
+    against a local mock server in the test suite, NOT against a live Copilot
+    account. GitHub may change the protocol, headers, or models at any time.
+    Prefer OpenAI-compatible or Ollama providers when reliability matters.
+
+REQUEST LIFECYCLE AND ERRORS
+
+    - Responses are asynchronous; Neovim stays responsive.
+    - Failed requests are not stored as assistant messages. The question stays
+      in history and `r` retries it after the configuration is fixed.
+    - A missing API key fails immediately without starting a request.
+    - `x` cancels the request; late results are ignored. The question remains
+      and can be retried with `r`.
+    - Errors include timeouts, connection/TLS failures, HTTP status codes, and
+      provider error messages.
+    - `max_history` limits how many recent messages are sent per request
+      (trimmed to start on a user message); storage keeps the full history.
+
+================================================================================
+8. CONFIGURATION                                     *wtf-configuration*
+
+Defaults:
+
+>lua
+    require("wtf").setup({
+      provider = "openai",       -- "openai" | "ollama" | "copilot"
+      storage_dir = nil,         -- nil -> stdpath("data") .. "/wtf"
+      system_prompt = nil,       -- nil -> built-in tutor prompt; string/function
+      max_history = 40,          -- messages sent per request
+      window = {
+        width = 0.65,            -- fraction of columns, or absolute columns
+        height = 0.65,           -- fraction of lines, or absolute lines
+        border = "rounded",      -- any nvim_open_win border value
+        preview = 3,             -- max preview lines; 0 disables preview
+      },
+      signs = {
+        enabled = true,          -- `signs = false` is also accepted
+        active = "?",            -- up to two display cells
+      },
+      keymaps = {
+        ask = "<leader>wa",
+        open = "<leader>wo",
+        list = "<leader>wl",
+      },
+      providers = {
+        openai = {
+          endpoint = "https://api.openai.com/v1",
+          model = "gpt-4o-mini",
+          api_key = nil,
+          headers = {},
+          timeout = 120,
+        },
+        ollama = {
+          endpoint = "http://localhost:11434",
+          model = "llama3.2",
+          timeout = 120,
+        },
+        copilot = {
+          endpoint = nil,
+          token_endpoint =
+            "https://api.github.com/copilot_internal/v2/token",
+          model = "gpt-4o",
+          oauth_token = nil,
+          timeout = 120,
+        },
+      },
+    })
+<
+
+Options are deep-merged with defaults: partial tables keep their sibling
+defaults (for example `providers = { openai = { model = "x" } }` keeps the
+default endpoint, timeout, and headers). Each keymap can be set to `false`, or
+all can be disabled with `keymaps = false`. `signs.active` must fit in two
+display cells. `window.preview` must be a non-negative number. `provider` must
+be `openai`, `ollama`, or `copilot`.
+
+Signs are native extmark signs in the sign column on the first line of each
+active conversation, highlighted with `WtfSign` (linked to `Comment` by
+default).
+
+SYSTEM PROMPT
+
+`system_prompt` may be `nil` (built-in tutor instructions), a string that
+replaces them, or a function `function(ctx) -> string` where `ctx` is:
+
+    { snippet = string, filetype = string, file = string,
+      status = string, title = string }
+
+The selected-code block is appended automatically to every request, including
+context notes for `stale`, `orphaned`, or `archived` conversations. If the
+function errors, the error is shown in the conversation window and the request
+can be retried.
+
+================================================================================
+9. ANCHORING AND LIFECYCLE                                 *wtf-anchors*
+
+Conversations are attached to code using several signals together:
+
+    1. Captured selection: `original_snippet` (selected text),
+       `source` (full lines spanned), 1-based `start_line`/`end_line`,
+       selection kind (`line`, `char`, `block`), and up to three buffer lines
+       of context before and after the selection.
+    2. Fingerprint: SHA-256 of the source lines after stripping trailing
+       whitespace and common leading indentation. Pure reindentation and
+       trailing-space edits still match; content or line-count changes do not.
+    3. Live extmarks: boundary extmarks track the anchor while the buffer is
+       open. Edits are reconciled after each change using the recorded edit
+       shapes, so a collapsed anchor can be classified as a replacement
+       (`stale`) or a deletion (`orphaned`).
+    4. Conservative re-matching: if the tracked marks no longer cover the exact
+       normalized source, the whole buffer is searched. One exact match wins.
+       With several matches, a candidate wins only when its surrounding context
+       score is strictly higher than every other candidate's; ties are
+       ambiguous and never guessed.
+    5. File identity: project id/root, normalized file path, and `dev:ino`
+       when available. Saving refreshes the identity. In-editor renames
+       (`:file new`) migrate conversations to the new path (and project) and
+       keep live signs. External renames are detected by inode when the old
+       path is gone. Deleting a file outside Neovim marks its non-archived
+       conversations orphaned when observed.
+
+STATUSES                                                  *wtf-status*
+
+    active      *wtf-status-active*
+        Anchor matches the code (or the file has not been reopened since
+        creation). Shows a sign on the start line. Follow-ups allowed.
+
+    stale       *wtf-status-stale*
+        The tracked code changed, or on reload/reopen the snippet could not be
+        matched while the stored line range still contains non-blank text.
+        Loses the sign. History and follow-ups remain available. Becomes
+        `active` again if the exact original code is restored and matches
+        unambiguously.
+
+    orphaned    *wtf-status-orphaned*
+        The selected code was deleted, the file is missing, or the snippet
+        cannot be matched and its old lines are gone/blank. Loses the sign.
+        History and follow-ups remain available. Becomes `active` again if the
+        code reappears and matches unambiguously.
+
+    archived    *wtf-status-archived*
+        Explicitly archived with `:WtfArchive`. Never shows a sign again; full
+        history and follow-ups remain. Follow-ups keep the archived status.
+        Archiving is not undone by code changes.
+
+Status transitions are saved to the conversation file when they happen.
+Restoring a conversation from storage never overwrites messages appended in
+another window or session: each update reloads the fresh conversation first.
+
+================================================================================
+10. STORAGE                                                 *wtf-storage*
+
+Default root: `stdpath("data") .. "/wtf"`; override with `storage_dir`.
+
+    <root>/
+      index.json                         rebuildable lookup cache
+      conversations/
+        <project-id>/                    p_<16 hex chars of sha256(root)>
+          <conversation-id>.json         c_<timestamp>_<12 hex chars>.json
+
+    - Conversation files are the source of truth. Each stores id, title,
+      project id/root, normalized file path, file identity, filetype, status,
+      timestamps, anchor (snippet, source, fingerprint, selection kind,
+      context), and messages (role, content, created_at). No credentials.
+    - Writes are atomic: temporary file in the same directory, fsync, rename.
+      Conversation files use 0600 permissions.
+    - Project root: nearest ancestor containing `.git`, `.hg`, or `.svn`;
+      otherwise the current working directory if the file is inside it;
+      otherwise the file's directory. Project IDs hash the normalized real path,
+      so same-named projects in different locations never collide.
+    - `index.json` maps conversation ids to project/file/status/updated time. If
+      it is missing, malformed, or stale, Wtf rebuilds it or scans conversation
+      files instead; a damaged index cannot lose conversations.
+    - Malformed or schema-invalid conversation files are skipped (with a
+      one-time warning) and do not prevent other conversations from loading.
+      Conversation IDs are validated so they cannot escape the storage root.
+    - Files are plain, inspectable JSON and can be backed up or removed while
+      Neovim is closed.
+
+================================================================================
+11. TROUBLESHOOTING                                 *wtf-troubleshooting*
+
+"curl is required for AI requests but was not found in PATH."
+    Install curl or fix PATH for the environment Neovim was started from.
+
+"OpenAI API key (set OPENAI_API_KEY or providers.openai.api_key) is missing."
+    Export `OPENAI_API_KEY`, or set `providers.openai.api_key` to a string or
+    function. Press `r` in the conversation window to retry.
+
+"Could not connect to the provider."
+    Check the endpoint URL and that Ollama or your local server is running.
+
+"Request timed out after Ns."
+    Increase `providers.<name>.timeout` or cancel and retry.
+
+"No GitHub Copilot login found."
+    Sign in with your Copilot plugin, or set `GH_COPILOT_TOKEN`,
+    `GITHUB_COPILOT_TOKEN`, or `providers.copilot.oauth_token`. Remember the
+    Copilot caveat in |wtf-copilot|.
+
+A sign disappeared after editing.
+    Expected: changed code marks the conversation `stale`; deleted code marks
+    it `orphaned`. Reach it through `:WtfList`; restore the exact code to make
+    it `active` again.
+
+A keymap was not created.
+    The key was already mapped in that mode (Wtf skips it with a notice), or it
+    was disabled with `keymaps = { ask = false }`. Check `:map <leader>wa`.
+
+":WtfOpen" says no conversation here.
+    The cursor is not inside an active anchor. Use `:WtfList` or
+    `:WtfList all` for stale, orphaned, archived, or other-file conversations.
+
+================================================================================
+12. TESTS                                                     *wtf-tests*
+
+The suite is self-contained; it uses a local Python mock HTTP server and needs
+no API keys or network access. From the repository root:
+
+    make test
+    make test FILTER="lifecycle"
+
+or directly:
+
+    nvim --headless --clean -u NONE -l tests/run.lua [name-filter]
+
+Requirements: Neovim 0.10+, `python3` (standard library only), and `curl`.
+Specs cover configuration/storage (7 tests), anchors (11), providers (10), and
+integration/UI flows (16).
+
+================================================================================
+13. LIMITATIONS                                         *wtf-limitations*
+
+    - Non-streaming: answers appear when the provider finishes. Cancellation
+      terminates curl and ignores late output.
+    - No source modification, tools, agents, completion, or indexing.
+    - The conversation window shows Markdown as text (in a `markdown` scratch
+      buffer with role/pending/error highlights); no custom renderer.
+    - Anchor matching is conservative: duplicated code whose context cannot
+      distinguish copies is not guessed.
+    - Copilot support relies on undocumented internal endpoints and is verified
+      against mocks only, not live accounts.
+    - Developed and tested on Linux; other platforms require Neovim 0.10+,
+      curl, and the standard filesystem APIs.
+
+================================================================================
+14. LICENSE                                                   *wtf-license*
+
+MIT. See the LICENSE file in the repository.
+
+vim:tw=78:ts=8:noet:ft=help:norl:
